@@ -22,11 +22,22 @@ SCOPES = ["https://www.googleapis.com/auth/admin.directory.group.member"]
 
 
 def expired(grants: list[dict], today: dt.date) -> list[dict]:
-    out = []
     for g in grants:
         if not g["group"].split("@")[0].startswith("access-"):
             raise ValueError(f"refusing to expire non access-* group: {g['group']}")
-        if dt.date.fromisoformat(str(g["expires"])) < today:
+
+    def pair(g):
+        return (g["group"].lower(), g["email"].lower())
+
+    # A renewed grant (a later entry for the same person and group) keeps access alive.
+    latest: dict[tuple[str, str], dt.date] = {}
+    for g in grants:
+        d = dt.date.fromisoformat(str(g["expires"]))
+        latest[pair(g)] = max(d, latest.get(pair(g), d))
+    out, done = [], set()
+    for g in grants:
+        if latest[pair(g)] < today and pair(g) not in done:
+            done.add(pair(g))
             out.append(g)
     return out
 
@@ -47,16 +58,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.apply or not todo:
         return 0
 
-    import google.auth
-    from google.oauth2 import service_account
     from googleapiclient.discovery import build
     from googleapiclient.errors import HttpError
 
-    if args.credentials:
-        creds = service_account.Credentials.from_service_account_file(args.credentials, scopes=SCOPES)
-    else:
-        creds, _ = google.auth.default(scopes=SCOPES)
-    creds = creds.with_subject(args.delegated_admin)
+    from directory import make_credentials
+
+    creds = make_credentials(SCOPES, args.delegated_admin, args.credentials)
     api = build("admin", "directory_v1", credentials=creds, cache_discovery=False)
 
     failed = 0

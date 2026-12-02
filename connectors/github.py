@@ -19,6 +19,7 @@ class GitHub(Connector):
     def __init__(self, cfg: dict, token: str, session: requests.Session | None = None):
         super().__init__(cfg)
         self.s = session or requests.Session()
+        self._pending: set[str] = set()
         self.s.headers.update({
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
@@ -65,8 +66,11 @@ class GitHub(Connector):
     def list_members(self) -> dict[str, str]:
         members = {m["login"].lower(): "member" for m in self._get_all(f"/orgs/{self.org}/members", role="member")}
         members |= {m["login"].lower(): "admin" for m in self._get_all(f"/orgs/{self.org}/members", role="admin")}
+        self._pending = set()
         for inv in self._get_all(f"/orgs/{self.org}/invitations"):
             if inv.get("login"):  # email-only invites can't be matched to a username
+                if inv["login"].lower() not in members:
+                    self._pending.add(inv["login"].lower())
                 members.setdefault(inv["login"].lower(), _INVITE_ROLES.get(inv.get("role"), "member"))
         return members
 
@@ -88,7 +92,8 @@ class GitHub(Connector):
         for slug, groups in self.cfg.get("teams", {}).items():
             want = self._desired_usernames(directory, groups) - ignore
             have = {m["login"].lower() for m in self._get_all(f"/orgs/{self.org}/teams/{slug}/members")}
-            for login in sorted(want - have):
+            # Pending invitees can't be team members yet; adding them would repeat every run.
+            for login in sorted(want - have - self._pending):
                 changes.append(Change(self.name, "team_add", login, slug,
                                       lambda l=login, t=slug: self._send(
                                           "PUT", f"/orgs/{self.org}/teams/{t}/memberships/{l}", {"role": "member"})))

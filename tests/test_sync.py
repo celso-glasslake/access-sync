@@ -98,6 +98,18 @@ def test_guard_blocks_whole_app_unless_forced():
     assert len(conn.calls) == 5
 
 
+def test_guard_counts_team_removals():
+    from model import Change
+    teams = [Change("x", "team_remove", str(i)) for i in range(3)]
+    assert sync.removal_guard(teams, 100, {"max_removals": 2})
+
+
+def test_slack_failure_does_not_raise(monkeypatch):
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "http://localhost:9/x")
+    monkeypatch.setattr(sync.urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError("down")))
+    sync.notify(["hello"])
+
+
 def test_failed_change_reported_and_others_continue():
     class Flaky(FakeConnector):
         def add(self, key, role):
@@ -178,8 +190,7 @@ def test_github_plan_with_invites_unmapped_users_and_teams():
     assert got == {
         ("set_role", "ana-gh", "member -> admin"),
         ("remove", "gone-user", "member"),
-        ("team_add", "ben-gh", "engineering"),
-        ("team_remove", "ben-gh", "leads"),
+        ("team_remove", "ben-gh", "leads"),  # ben is a pending invitee: no team_add
     }
     assert warnings == ["github: cy@acme.com should have access but has no account mapping"]
 
@@ -206,9 +217,24 @@ def test_nested_groups_expand_and_skip_suspended_and_cycles():
     d._cache = {}
     d._list = lambda g: data[g]
     assert d.members("access-aws-dev") == {"ana@acme.com", "zed@acme.com"}
+    # The cycle must not leave a truncated entry behind for the other group.
+    assert d.members("role-eng") == {"ana@acme.com", "zed@acme.com"}
+
+
+def test_directory_drops_outside_domain():
+    d = GoogleDirectory.__new__(GoogleDirectory)
+    d._cache, d._domain = {}, "acme.com"
+    d._list = lambda g: [{"type": "USER", "email": "a@acme.com"}, {"type": "USER", "email": "x@evil.com"}]
+    assert d.members("g") == {"a@acme.com"}
 
 
 # ---------------------------------------------------------------- expiry
+
+def test_renewed_grant_is_not_expired():
+    grants = [{"group": "access-aws-prod@acme.com", "email": "A@acme.com", "expires": "2026-11-01"},
+              {"group": "access-aws-prod@acme.com", "email": "a@acme.com", "expires": "2026-12-20"}]
+    assert expire.expired(grants, dt.date(2026, 12, 2)) == []
+
 
 def test_expiry_selects_past_dates_and_refuses_role_groups():
     grants = [{"group": "access-aws-prod@acme.com", "email": "a", "expires": "2026-12-01"},
