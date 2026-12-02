@@ -96,8 +96,10 @@ def build_connector(name: str, cfg: dict) -> Connector:
     raise ValueError(f"no connector for {name!r}")
 
 
-def notify(lines: list[str]) -> None:
-    """Post to #access-log. Logs also go to stdout for Cloud Logging -> locked GCS bucket."""
+def notify(lines: list[str]) -> bool:
+    """Post to #access-log. Logs also go to stdout for Cloud Logging -> locked GCS bucket.
+
+    Returns False if the Slack post failed, so the run can exit non-zero."""
     for line in lines:
         log.info(line)
     url = os.environ.get("SLACK_WEBHOOK_URL")
@@ -108,6 +110,8 @@ def notify(lines: list[str]) -> None:
             urllib.request.urlopen(req, timeout=10)
         except Exception as e:  # changes may already be applied; never lose the exit code
             log.error("could not post to Slack: %s", e)
+            return False
+    return True
 
 
 def run_app(conn: Connector, directory: Directory, limits: dict, apply: bool, force: bool) -> tuple[list[str], bool]:
@@ -155,8 +159,10 @@ def main(argv: list[str] | None = None, directory: Directory | None = None,
 
     if directory is None:
         from directory import GoogleDirectory
-        directory = GoogleDirectory(config["google"]["delegated_admin"], args.credentials,
-                                    config["google"].get("domain"))
+        domain = config["google"].get("domain")
+        if not domain:  # fail closed: without it, outside addresses would get access
+            raise SystemExit("google.domain (a domain or list of domains) is required in the config")
+        directory = GoogleDirectory(config["google"]["delegated_admin"], args.credentials, domain)
 
     limits = config.get("limits", {})
     all_ok = True
@@ -173,8 +179,8 @@ def main(argv: list[str] | None = None, directory: Directory | None = None,
         report += lines
         all_ok &= ok
 
-    notify(report)
-    return 0 if all_ok else 1
+    posted = notify(report)
+    return 0 if all_ok and posted else 1
 
 
 if __name__ == "__main__":

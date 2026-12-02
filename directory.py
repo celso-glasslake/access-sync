@@ -19,7 +19,7 @@ def make_credentials(scopes: list[str], subject: str, credentials_file: str | No
 
     With a key file, or ADC that is a service account key, this is a plain
     `with_subject`. On Cloud Run / GCE the ADC are metadata-server credentials, which
-    cannot set a subject, so we sign the JWT through the IAM API instead. That needs
+    cannot set a subject, so we sign the JWT through the IAM signBlob API instead. That needs
     the service account to have roles/iam.serviceAccountTokenCreator on itself.
     """
     import google.auth
@@ -30,9 +30,13 @@ def make_credentials(scopes: list[str], subject: str, credentials_file: str | No
     if credentials_file:
         creds = service_account.Credentials.from_service_account_file(credentials_file, scopes=scopes)
         return creds.with_subject(subject)
-    creds, _ = google.auth.default()
+    # cloud-platform is needed to call the IAM signBlob API on the metadata-server path.
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
     if hasattr(creds, "with_subject"):
         return creds.with_scopes(scopes).with_subject(subject)
+    if not hasattr(creds, "service_account_email"):
+        raise RuntimeError("Application default credentials are not a service account; "
+                           "run as a service account or pass --credentials")
     request = ga_requests.Request()
     creds.refresh(request)  # populates service_account_email
     signer = iam.Signer(request, creds, creds.service_account_email)
@@ -42,17 +46,20 @@ def make_credentials(scopes: list[str], subject: str, credentials_file: str | No
 
 
 class GoogleDirectory:
-    _domain: str | None = None
+    _domains: tuple[str, ...] = ()
 
     def __init__(self, delegated_admin: str, credentials_file: str | None = None,
-                 domain: str | None = None):
+                 domain: str | list[str] | None = None):
         # Imported here so tests and dry runs of other parts don't need the libs.
+        domains = [domain] if isinstance(domain, str) else list(domain or [])
+        if not domains:  # validate before any network or credential work
+            raise ValueError("at least one domain is required to filter group members")
+        self._domains = tuple("@" + x.lower() for x in domains)
         from googleapiclient.discovery import build
 
         creds = make_credentials(SCOPES, delegated_admin, credentials_file)
         self._api = build("admin", "directory_v1", credentials=creds, cache_discovery=False)
         self._cache: dict[str, set[str]] = {}
-        self._domain = domain.lower() if domain else None
 
     def _list(self, group: str) -> list[dict]:
         out, token = [], None
@@ -86,7 +93,7 @@ class GoogleDirectory:
                 elif m.get("type") == "USER" and m.get("status", "ACTIVE") == "ACTIVE":
                     email = m["email"].lower()
                     # Outside addresses never get access, even if someone adds them to a group.
-                    if self._domain is None or email.endswith("@" + self._domain):
+                    if not self._domains or email.endswith(self._domains):
                         emails.add(email)
                 # CUSTOMER (whole-domain) members are ignored on purpose.
         return emails
