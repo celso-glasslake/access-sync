@@ -98,6 +98,60 @@ def test_guard_blocks_whole_app_unless_forced():
     assert len(conn.calls) == 5
 
 
+def test_guard_counts_team_removals():
+    from model import Change
+    teams = [Change("x", "team_remove", str(i)) for i in range(3)]
+    assert sync.removal_guard(teams, 100, {"max_removals": 2})
+
+
+def test_guard_percentage_applies_to_team_removals():
+    from model import Change
+    one = [Change("x", "team_remove", "a")]
+    assert sync.removal_guard(one, 5, {"max_removals": 2, "max_removal_pct": 10})  # 20%
+
+
+def test_slack_failure_makes_run_exit_nonzero(tmp_path, monkeypatch):
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "http://localhost:9/x")
+    monkeypatch.setattr(sync.urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError("down")))
+    path = tmp_path / "m.yaml"
+    path.write_text(yaml.safe_dump({"google": {}, "apps": {"fake": CFG}}))
+    assert sync.main(["--config", str(path)], directory=DIR,
+                     connectors={"fake": FakeConnector(CFG, {})}) == 1
+
+
+def test_main_requires_google_domain(tmp_path):
+    path = tmp_path / "m.yaml"
+    path.write_text(yaml.safe_dump({"google": {"delegated_admin": "a@acme.com"}, "apps": {}}))
+    with pytest.raises(SystemExit):
+        sync.main(["--config", str(path)])
+
+
+def test_linear_guest_role_change_is_reported_not_silent():
+    from types import SimpleNamespace
+    from connectors.linear import Linear
+    conn = Linear({}, "k", session=SimpleNamespace(headers={}))
+    conn._roles, conn._user_ids = {"g@acme.com": "guest"}, {"g@acme.com": "id1"}
+    with pytest.raises(RuntimeError, match="guest"):
+        conn.set_role("g@acme.com", "member")
+
+
+def test_github_pending_invitees_tracked_and_not_team_added():
+    conn = gh({
+        "/orgs/acme/members?role=member": [], "/orgs/acme/members?role=admin": [],
+        "/orgs/acme/invitations": [{"login": "ben-gh", "role": "direct_member"}],
+        "/orgs/acme/teams/engineering/members": [], "/orgs/acme/teams/leads/members": [],
+    })
+    conn.list_members()
+    assert conn._pending == {"ben-gh"}
+    assert not [c for c in conn.extra_changes(DIR, set()) if c.key == "ben-gh"]
+
+
+def test_slack_failure_does_not_raise(monkeypatch):
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "http://localhost:9/x")
+    monkeypatch.setattr(sync.urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError("down")))
+    sync.notify(["hello"])
+
+
 def test_failed_change_reported_and_others_continue():
     class Flaky(FakeConnector):
         def add(self, key, role):
@@ -178,8 +232,7 @@ def test_github_plan_with_invites_unmapped_users_and_teams():
     assert got == {
         ("set_role", "ana-gh", "member -> admin"),
         ("remove", "gone-user", "member"),
-        ("team_add", "ben-gh", "engineering"),
-        ("team_remove", "ben-gh", "leads"),
+        ("team_remove", "ben-gh", "leads"),  # ben is a pending invitee: no team_add
     }
     assert warnings == ["github: cy@acme.com should have access but has no account mapping"]
 
@@ -206,9 +259,70 @@ def test_nested_groups_expand_and_skip_suspended_and_cycles():
     d._cache = {}
     d._list = lambda g: data[g]
     assert d.members("access-aws-dev") == {"ana@acme.com", "zed@acme.com"}
+    # The cycle must not leave a truncated entry behind for the other group.
+    assert d.members("role-eng") == {"ana@acme.com", "zed@acme.com"}
+
+
+def test_directory_drops_outside_domain():
+    d = GoogleDirectory.__new__(GoogleDirectory)
+    d._cache, d._domains = {}, ("@acme.com", "@acme.io")
+    d._list = lambda g: [{"type": "USER", "email": "a@acme.com"}, {"type": "USER", "email": "b@acme.io"},
+                         {"type": "USER", "email": "x@evil.com"}]
+    assert d.members("g") == {"a@acme.com", "b@acme.io"}
+
+
+def test_directory_requires_a_domain(monkeypatch):
+    import directory
+    monkeypatch.setattr(directory, "make_credentials", lambda *a, **k: object())
+    with pytest.raises(ValueError):
+        GoogleDirectory("admin@acme.com", None, None)
+
+
+def test_make_credentials_rejects_non_service_account_adc(monkeypatch):
+    import google.auth
+    import directory
+
+    class UserCreds:  # e.g. gcloud user credentials
+        pass
+
+    monkeypatch.setattr(google.auth, "default", lambda scopes=None: (UserCreds(), "p"))
+    with pytest.raises(RuntimeError, match="not a service account"):
+        directory.make_credentials(["s"], "admin@acme.com")
+
+
+def test_make_credentials_uses_with_subject_for_key_based_adc(monkeypatch):
+    import google.auth
+    import directory
+
+    class KeyCreds:
+        def with_scopes(self, scopes):
+            self.scopes = scopes
+            return self
+
+        def with_subject(self, subject):
+            self.subject = subject
+            return self
+
+    c = KeyCreds()
+    seen = {}
+    monkeypatch.setattr(google.auth, "default", lambda scopes=None: (seen.setdefault("s", scopes) and c, "p"))
+    assert directory.make_credentials(["s"], "admin@acme.com") is c
+    assert c.subject == "admin@acme.com" and "cloud-platform" in seen["s"][0]
 
 
 # ---------------------------------------------------------------- expiry
+
+def test_renewed_grant_is_not_expired():
+    grants = [{"group": "access-aws-prod@acme.com", "email": "A@acme.com", "expires": "2026-11-01"},
+              {"group": "access-aws-prod@acme.com", "email": "a@acme.com", "expires": "2026-12-20"}]
+    assert expire.expired(grants, dt.date(2026, 12, 2)) == []
+
+
+def test_expiry_dedupes_and_matches_email_case_insensitively():
+    grants = [{"group": "access-x@acme.com", "email": "A@acme.com", "expires": "2026-01-01"},
+              {"group": "access-x@acme.com", "email": "a@acme.com", "expires": "2026-02-01"}]
+    assert len(expire.expired(grants, dt.date(2026, 12, 2))) == 1
+
 
 def test_expiry_selects_past_dates_and_refuses_role_groups():
     grants = [{"group": "access-aws-prod@acme.com", "email": "a", "expires": "2026-12-01"},

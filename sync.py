@@ -74,7 +74,7 @@ def plan(conn: Connector, directory: Directory,
 
 def removal_guard(changes: Iterable[Change], current_count: int, limits: dict) -> str | None:
     """Return a reason to stop if this run removes too many people from one tool."""
-    removals = sum(1 for c in changes if c.action == "remove")
+    removals = sum(1 for c in changes if c.action in ("remove", "team_remove"))
     max_n = limits.get("max_removals", 2)
     max_pct = limits.get("max_removal_pct", 10)
     if removals > max_n:
@@ -96,15 +96,22 @@ def build_connector(name: str, cfg: dict) -> Connector:
     raise ValueError(f"no connector for {name!r}")
 
 
-def notify(lines: list[str]) -> None:
-    """Post to #access-log. Logs also go to stdout for Cloud Logging -> locked GCS bucket."""
+def notify(lines: list[str]) -> bool:
+    """Post to #access-log. Logs also go to stdout for Cloud Logging -> locked GCS bucket.
+
+    Returns False if the Slack post failed, so the run can exit non-zero."""
     for line in lines:
         log.info(line)
     url = os.environ.get("SLACK_WEBHOOK_URL")
     if url and lines:
         body = json.dumps({"text": "\n".join(lines)}).encode()
         req = urllib.request.Request(url, body, {"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=10)
+        try:
+            urllib.request.urlopen(req, timeout=10)
+        except Exception as e:  # changes may already be applied; never lose the exit code
+            log.error("could not post to Slack: %s", e)
+            return False
+    return True
 
 
 def run_app(conn: Connector, directory: Directory, limits: dict, apply: bool, force: bool) -> tuple[list[str], bool]:
@@ -152,7 +159,10 @@ def main(argv: list[str] | None = None, directory: Directory | None = None,
 
     if directory is None:
         from directory import GoogleDirectory
-        directory = GoogleDirectory(config["google"]["delegated_admin"], args.credentials)
+        domain = config["google"].get("domain")
+        if not domain:  # fail closed: without it, outside addresses would get access
+            raise SystemExit("google.domain (a domain or list of domains) is required in the config")
+        directory = GoogleDirectory(config["google"]["delegated_admin"], args.credentials, domain)
 
     limits = config.get("limits", {})
     all_ok = True
@@ -169,8 +179,8 @@ def main(argv: list[str] | None = None, directory: Directory | None = None,
         report += lines
         all_ok &= ok
 
-    notify(report)
-    return 0 if all_ok else 1
+    posted = notify(report)
+    return 0 if all_ok and posted else 1
 
 
 if __name__ == "__main__":

@@ -40,6 +40,7 @@ class Linear(Connector):
         self.s.headers.update({"Authorization": api_key, "Content-Type": "application/json"})
         self._user_ids: dict[str, str] = {}
         self._invite_ids: dict[str, str] = {}
+        self._roles: dict[str, str] = {}
 
     def _q(self, query: str, variables: dict | None = None) -> dict:
         r = self.s.post(API, json={"query": query, "variables": variables or {}}, timeout=30)
@@ -60,6 +61,7 @@ class Linear(Connector):
 
     def list_members(self) -> dict[str, str]:
         members: dict[str, str] = {}
+        self._roles = members
         self._user_ids.clear()
         self._invite_ids.clear()
         for u in self._paged(USERS, "users"):
@@ -87,6 +89,9 @@ class Linear(Connector):
             self.remove(key)
             self.add(key, role)
             return
+        if self._roles.get(key) == "guest":
+            raise RuntimeError(f"{key} is a Linear guest; change guest -> {role} by hand "
+                               "(admin promote/demote does not apply to guests)")
         mutation = "userPromoteAdmin" if role == "admin" else "userDemoteAdmin"
         self._q(f"mutation($id: String!) {{ {mutation}(id: $id) {{ success }} }}", {"id": uid})
 
