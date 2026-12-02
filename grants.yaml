@@ -1,0 +1,6 @@
+# Written by the Slack approval app. One entry per approved access-* grant.
+- group: access-aws-prod@acme.com
+  email: alice@acme.com
+  expires: 2026-12-03
+  approved_by: bob@acme.com
+  reason: "Investigate prod incident INC-142"

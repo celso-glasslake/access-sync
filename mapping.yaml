@@ -1,0 +1,54 @@
+# Which Google Groups grant what in each tool.
+# Changes to this file go through a PR reviewed by access-admins (CODEOWNERS).
+
+google:
+  domain: acme.com
+  # Admin the service account impersonates (domain-wide delegation).
+  # The service account only gets the read-only scope:
+  #   https://www.googleapis.com/auth/admin.directory.group.member.readonly
+  delegated_admin: it-bot@acme.com
+
+limits:
+  # A run that would remove more than either limit from one tool aborts.
+  # Bigger removals need `--force`.
+  max_removals: 2
+  max_removal_pct: 10
+
+apps:
+  github:
+    org: acme
+    # GitHub accounts are personal: map work email -> GitHub username.
+    usernames:
+      alice@acme.com: alice-dev
+      bob@acme.com: bobcodes
+    # First matching group wins, so list the most privileged first.
+    roles:
+      - group: access-github-admin@acme.com
+        role: admin
+      - group: role-eng@acme.com
+        role: member
+      - group: role-product@acme.com
+        role: member
+    # GitHub team slug -> groups whose members belong in it.
+    teams:
+      engineering: [role-eng@acme.com]
+      product: [role-product@acme.com]
+    # Accounts sync never touches (bots, break-glass owner). Give each an owner.
+    ignore:
+      - acme-ci-bot        # owner: alice@acme.com
+      - acme-breakglass    # owner: founders
+
+  linear:
+    roles:
+      - group: access-admins@acme.com
+        role: admin
+      - group: role-eng@acme.com
+        role: member
+      - group: role-product@acme.com
+        role: member
+      - group: role-design@acme.com
+        role: member
+      - group: role-ops@acme.com
+        role: member
+    ignore:
+      - linear-bot@acme.com
